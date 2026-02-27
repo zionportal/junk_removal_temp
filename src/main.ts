@@ -8,8 +8,26 @@ type LeadRecord = {
 
 const phoneDisplay = '(208) 555-0147'
 const phoneHref = 'tel:+12085550147'
-const leadStorageKey = 'treasure-valley-junk-leads'
 const leadEndpoint = import.meta.env.VITE_LEAD_ENDPOINT?.trim()
+const leadThrottleKey = 'tvhc-last-lead-submission'
+const minimumHumanSubmitDelayMs = 1200
+const submissionCooldownMs = 15000
+const requestTimeoutMs = 10000
+const defaultFieldMaxLength = 160
+const fieldLengthLimits: Record<string, number> = {
+  name: 80,
+  phone: 32,
+  email: 120,
+  service: 80,
+  location: 120,
+  zip: 12,
+  city: 80,
+  business: 120,
+  timeline: 120,
+  preferred_date: 24,
+  details: 900,
+  page: 120,
+}
 
 const normalizePath = (path: string): string => {
   const noIndex = path.replace(/index\.html$/, '')
@@ -22,6 +40,86 @@ const normalizePath = (path: string): string => {
   }
 
   return noIndex
+}
+
+const sanitizeLeadValue = (rawValue: string, fieldName: string): string => {
+  const maxLength = fieldLengthLimits[fieldName] ?? defaultFieldMaxLength
+
+  return rawValue
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+    .replace(/[<>`]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLength)
+}
+
+const getPhoneDigits = (value: string): string => value.replace(/\D/g, '')
+
+const isSecureLeadEndpoint = (endpoint: string): boolean => {
+  try {
+    const parsed = new URL(endpoint)
+    if (parsed.protocol === 'https:') {
+      return true
+    }
+
+    return (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    )
+  } catch {
+    return false
+  }
+}
+
+const getSourceUrl = (): string =>
+  `${window.location.origin}${normalizePath(window.location.pathname)}`
+
+const showStatusMessage = (
+  statusNode: HTMLElement | null,
+  message: string,
+  isError: boolean,
+): void => {
+  if (!statusNode) {
+    return
+  }
+
+  statusNode.textContent = message
+  statusNode.classList.toggle('text-brand-teal', !isError)
+  statusNode.classList.toggle('text-red-700', isError)
+}
+
+const isSubmissionThrottled = (): boolean => {
+  try {
+    const lastSubmission = Number(sessionStorage.getItem(leadThrottleKey) ?? '0')
+    return Date.now() - lastSubmission < submissionCooldownMs
+  } catch {
+    return false
+  }
+}
+
+const setSubmissionTimestamp = (): void => {
+  try {
+    sessionStorage.setItem(leadThrottleKey, String(Date.now()))
+  } catch {
+    // no-op: session storage may be disabled
+  }
+}
+
+const validateLeadData = (data: Record<string, string>): string | null => {
+  if (!data.name || data.name.length < 2) {
+    return 'Please enter your full name.'
+  }
+
+  const phoneDigits = getPhoneDigits(data.phone ?? '')
+  if (phoneDigits.length < 10 || phoneDigits.length > 15) {
+    return 'Please enter a valid phone number.'
+  }
+
+  if (data.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(data.email)) {
+    return 'Please enter a valid email address.'
+  }
+
+  return null
 }
 
 const applyPhoneNumber = (): void => {
@@ -141,28 +239,29 @@ const preselectService = (): void => {
   })
 }
 
-const persistLeadLocally = (record: LeadRecord): void => {
-  try {
-    const existingRaw = localStorage.getItem(leadStorageKey)
-    const existing: LeadRecord[] = existingRaw ? (JSON.parse(existingRaw) as LeadRecord[]) : []
-    existing.unshift(record)
-    localStorage.setItem(leadStorageKey, JSON.stringify(existing.slice(0, 50)))
-  } catch {
-    // no-op: local storage may be disabled
-  }
-}
-
 const sendLeadToEndpoint = async (record: LeadRecord): Promise<void> => {
-  if (!leadEndpoint) {
-    return
+  if (!leadEndpoint || !isSecureLeadEndpoint(leadEndpoint)) {
+    throw new Error('Lead endpoint is missing or insecure')
   }
+
+  const controller = new AbortController()
+  const timeoutId = window.setTimeout(() => controller.abort(), requestTimeoutMs)
 
   const response = await fetch(leadEndpoint, {
     method: 'POST',
+    mode: 'cors',
+    credentials: 'omit',
+    cache: 'no-store',
+    redirect: 'error',
+    referrerPolicy: 'strict-origin-when-cross-origin',
     headers: {
       'Content-Type': 'application/json',
+      'X-Requested-With': 'XMLHttpRequest',
     },
     body: JSON.stringify(record),
+    signal: controller.signal,
+  }).finally(() => {
+    window.clearTimeout(timeoutId)
   })
 
   if (!response.ok) {
@@ -172,55 +271,81 @@ const sendLeadToEndpoint = async (record: LeadRecord): Promise<void> => {
 
 const attachLeadForms = (): void => {
   document.querySelectorAll<HTMLFormElement>('[data-lead-form]').forEach((form) => {
+    form.dataset.startedAt = String(Date.now())
+
     form.addEventListener('submit', async (event) => {
       event.preventDefault()
 
       const submitButton = form.querySelector<HTMLButtonElement>('button[type="submit"]')
       const status = form.querySelector<HTMLElement>('[data-form-status]')
 
-      submitButton?.setAttribute('disabled', 'true')
-      submitButton?.classList.add('opacity-70', 'cursor-not-allowed')
+      if (!form.reportValidity()) {
+        return
+      }
+
+      const startedAt = Number(form.dataset.startedAt ?? '0')
+      if (Date.now() - startedAt < minimumHumanSubmitDelayMs) {
+        showStatusMessage(status, 'Please wait a second, then submit your request.', true)
+        return
+      }
+
+      if (isSubmissionThrottled()) {
+        showStatusMessage(status, 'Please wait a few seconds before submitting again.', true)
+        return
+      }
 
       const formData = new FormData(form)
-      const normalizedData: Record<string, string> = {}
-      formData.forEach((value, key) => {
-        normalizedData[key] = String(value).trim()
-      })
-
-      if (normalizedData.company) {
+      const honeypotValue = String(formData.get('company') ?? '').trim()
+      if (honeypotValue.length > 0) {
         window.location.href = '/thank-you.html'
         return
       }
 
-      delete normalizedData.company
+      const normalizedData: Record<string, string> = {}
+      formData.forEach((value, key) => {
+        if (key === 'company') {
+          return
+        }
+
+        normalizedData[key] = sanitizeLeadValue(String(value), key)
+      })
+
+      const validationError = validateLeadData(normalizedData)
+      if (validationError) {
+        showStatusMessage(status, validationError, true)
+        return
+      }
+
+      submitButton?.setAttribute('disabled', 'true')
+      submitButton?.classList.add('opacity-70', 'cursor-not-allowed')
 
       const record: LeadRecord = {
         submittedAt: new Date().toISOString(),
-        sourceUrl: window.location.href,
+        sourceUrl: getSourceUrl(),
         data: normalizedData,
       }
 
       try {
-        persistLeadLocally(record)
         await sendLeadToEndpoint(record)
+        setSubmissionTimestamp()
 
-        if (status) {
-          status.textContent = 'Thanks. Your quote request is in. We will call shortly.'
-          status.classList.remove('text-red-700')
-          status.classList.add('text-brand-teal')
-        }
+        showStatusMessage(
+          status,
+          'Thanks. Your quote request is in. We will call shortly.',
+          false,
+        )
 
         form.reset()
+        form.dataset.startedAt = String(Date.now())
         window.setTimeout(() => {
           window.location.href = '/thank-you.html'
         }, 520)
       } catch {
-        if (status) {
-          status.textContent =
-            'We could not submit online right now. Please call us at (208) 555-0147.'
-          status.classList.remove('text-brand-teal')
-          status.classList.add('text-red-700')
-        }
+        showStatusMessage(
+          status,
+          'We could not submit online securely right now. Please call us at (208) 555-0147.',
+          true,
+        )
       } finally {
         submitButton?.removeAttribute('disabled')
         submitButton?.classList.remove('opacity-70', 'cursor-not-allowed')
